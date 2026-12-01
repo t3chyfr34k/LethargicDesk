@@ -3,12 +3,15 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:web": "vite --host 0.0.0.0",
-    "setup:radicale": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\radicale\\setup.ps1",
+    "start": "node server/index.js",
     "build": "tsc -b && vite build",
-    "preview": "vite preview --host 0.0.0.0",
+    "preview": "vite preview",
+    "test:e2e": "playwright test",
     "test": "vitest run",
     "lint": "eslint ."
   },
@@ -16,13 +19,17 @@
     "@supabase/supabase-js": "^2.119.0",
     "date-fns": "^4.1.0",
     "dexie": "^4.4.7",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
     "lucide-react": "^0.468.0",
+    "mongodb": "^7.9.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.9.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.1",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.1.0",

@@ -2,7 +2,7 @@ import type { RealtimeChannel, User } from '@supabase/supabase-js'
 import type { Table } from 'dexie'
 import { db } from './database'
 import { supabase } from './supabase'
-import { createCompanyWorkspace, getActiveWorkspaceId, getWorkspaceStorageScope } from './workspaces'
+import { getActiveWorkspaceId, getWorkspaceStorageScope } from './workspaces'
 import { getWorkspaces, replaceWorkspaces } from './workspaces'
 import type { LocalFile } from '../types'
 
@@ -16,6 +16,10 @@ let channel: RealtimeChannel | null = null
 let mounted = false
 let syncRequested=false
 let syncGeneration=0
+type WorkspaceAuditEntry={action:'created'|'updated'|'deleted';collection:string;workspace_id:string;user_id:string}
+let auditQueue:WorkspaceAuditEntry[]=[]
+let auditTimer=0
+let auditRetryCount=0
 type PendingDelete={id:string;workspace_id:string;collection:string;record_id:string;updated_at:string}
 class StaleSyncError extends Error {}
 function assertSyncContext(user:User,database:typeof db,generation:number,scope:string){if(syncGeneration!==generation||currentUser?.id!==user.id||db!==database||getWorkspaceStorageScope()!==scope)throw new StaleSyncError('Account changed while syncing.')}
@@ -118,20 +122,11 @@ async function syncWorkspaceList():Promise<void>{
   replaceWorkspaces(merged)
   window.dispatchEvent(new Event('cloud-workspaces-changed'))
 }
-function ensureSignupCompany(user: User): void {
-  const details = user.user_metadata.onboarding_company as { id?: unknown; name?: unknown; role_title?: unknown; start_date?: unknown } | undefined
-  if (typeof details?.id !== 'string' || typeof details.name !== 'string' || typeof details.role_title !== 'string' || typeof details.start_date !== 'string') return
-  if (getWorkspaces().some((workspace) => workspace.id === details.id)) return
-  createCompanyWorkspace(details.name, details.role_title, details.start_date, details.id)
-  window.dispatchEvent(new Event('cloud-workspaces-changed'))
-}
 export async function startCloudSync(user:User):Promise<()=>void> {
   stopCloudSync(); currentUser=user; mounted=true;syncRequested=false
   const database=db,scope=getWorkspaceStorageScope(),generation=syncGeneration
   reportStatus('syncing')
   try{await syncWorkspaceList()}catch(error){if(error instanceof StaleSyncError)return()=>{};throw error}
-  try{assertSyncContext(user,database,generation,scope)}catch{return()=>{}}
-  ensureSignupCompany(user)
   try{assertSyncContext(user,database,generation,scope)}catch{return()=>{}}
   if(!supabase)return()=>{}
   channel=supabase.channel(`workspace-sync:${user.id}:${getActiveWorkspaceId()}`).on('postgres_changes',{event:'*',schema:'public',table:'workspace_records',filter:`user_id=eq.${user.id}`},(event)=>{
@@ -160,16 +155,38 @@ function attachLocalHooks(database:typeof db,user:User,scope:string,generation:n
   const detach:(()=>void)[]=[]
   for(const tableName of tables){
     const table=database.table(tableName)
+    const queueAudit=(action:WorkspaceAuditEntry['action'])=>{auditQueue.push({action,collection:tableName,workspace_id:getActiveWorkspaceId(),user_id:user.id});if(auditQueue.length>5000)auditQueue.splice(0,auditQueue.length-5000);if(!auditTimer){auditRetryCount=0;auditTimer=window.setTimeout(()=>{auditTimer=0;void flushWorkspaceAudit()},500)}}
     const schedule=()=>{if(scheduled||!mounted)return;try{assertSyncContext(user,database,generation,scope)}catch{return}scheduled=true;window.setTimeout(()=>{scheduled=false;try{assertSyncContext(user,database,generation,scope)}catch{return}void pushLocal().catch(()=>reportStatus('error'))},300)}
-    const creating=()=>{if(!syncing)schedule()}
-    const updating=()=>{if(!syncing)schedule()}
+    const creating=()=>{if(!syncing){queueAudit('created');schedule()}}
+    const updating=()=>{if(!syncing){queueAudit('updated');schedule()}}
     table.hook('creating',creating)
     table.hook('updating',updating)
-    const deleting=(primaryKey:unknown)=>{if(!syncing){try{assertSyncContext(user,database,generation,scope)}catch{return}const workspace=getActiveWorkspaceId(),record_id=String(primaryKey),id=`${workspace}:${tableName}:${record_id}`,deletions=readDeletes(scope);if(!deletions.some(item=>item.id===id))deletions.push({id,workspace_id:workspace,collection:tableName,record_id,updated_at:new Date().toISOString()});saveDeletes(deletions,scope);schedule()}}
+    const deleting=(primaryKey:unknown)=>{if(!syncing){try{assertSyncContext(user,database,generation,scope)}catch{return}queueAudit('deleted');const workspace=getActiveWorkspaceId(),record_id=String(primaryKey),id=`${workspace}:${tableName}:${record_id}`,deletions=readDeletes(scope);if(!deletions.some(item=>item.id===id))deletions.push({id,workspace_id:workspace,collection:tableName,record_id,updated_at:new Date().toISOString()});saveDeletes(deletions,scope);schedule()}}
     table.hook('deleting',deleting)
     detach.push(()=>{table.hook('creating').unsubscribe(creating);table.hook('updating').unsubscribe(updating);table.hook('deleting').unsubscribe(deleting)})
   }
   return()=>detach.forEach(remove=>remove())
+}
+async function flushWorkspaceAudit(){
+  if(!auditQueue.length||!supabase)return
+  let entries:WorkspaceAuditEntry[]=[]
+  try{
+    const {data}=await supabase.auth.getSession()
+    const token=data.session?.access_token
+    if(!token)return
+    const sessionUser=data.session?.user.id
+    entries=auditQueue.filter(entry=>entry.user_id===sessionUser).slice(0,100)
+    auditQueue=auditQueue.filter(entry=>entry.user_id!==sessionUser)
+    if(!entries.length)return
+    const response=await fetch('/api/client-logs',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`},body:JSON.stringify({event:'workspace.activity',entries}),keepalive:true})
+    if(!response.ok)throw new Error('Activity audit request failed.')
+    auditRetryCount=0
+    if(auditQueue.some(entry=>entry.user_id===sessionUser)&&!auditTimer)auditTimer=window.setTimeout(()=>{auditTimer=0;void flushWorkspaceAudit()},500)
+  }catch{
+    if(entries.length)auditQueue.unshift(...entries)
+    auditRetryCount+=1
+    if(auditRetryCount<=3&&!auditTimer)auditTimer=window.setTimeout(()=>{auditTimer=0;void flushWorkspaceAudit()},500*2**auditRetryCount)
+  }
 }
 export function stopCloudSync(){mounted=false;currentUser=null;syncGeneration++;if(channel){void supabase?.removeChannel(channel);channel=null}}
 export function requestCloudSync(){void pushLocal().catch(()=>reportStatus('error'))}

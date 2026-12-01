@@ -17,42 +17,30 @@ Deno.serve(async (request) => {
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
   if (!url || !serviceRoleKey) return json({ error: 'Username sign-up is not configured on the server.' }, 503)
 
-  let body: { username?: unknown; password?: unknown; currentlyWorking?: unknown; companyName?: unknown; joiningDate?: unknown; referralSource?: unknown }
+  let body: { username?: unknown; password?: unknown; fullName?: unknown; mobileNumber?: unknown; contactEmail?: unknown }
   try { body = await request.json() } catch { return json({ error: 'Invalid request.' }, 400) }
 
   const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : ''
   const password = typeof body.password === 'string' ? body.password : ''
-  const currentlyWorking = typeof body.currentlyWorking === 'boolean' ? body.currentlyWorking : null
-  const companyName = currentlyWorking && typeof body.companyName === 'string' ? body.companyName.trim() : ''
-  const joiningDate = currentlyWorking && typeof body.joiningDate === 'string' ? body.joiningDate : ''
-  const referralSource = typeof body.referralSource === 'string' ? body.referralSource.trim() : ''
+  const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : ''
+  const mobileNumber = typeof body.mobileNumber === 'string' ? body.mobileNumber.trim() : ''
+  const contactEmail = typeof body.contactEmail === 'string' ? body.contactEmail.trim().toLowerCase() : ''
   if (!usernamePattern.test(username)) return json({ error: 'Use 3–24 characters: letters, numbers, dot, underscore or hyphen. Start with a letter or number.' }, 400)
-  if (password.length < 12 || password.length > 128) return json({ error: 'Password must be between 12 and 128 characters.' }, 400)
-  if (companyName.length > 120) return json({ error: 'Company name must be 120 characters or fewer.' }, 400)
-  if (joiningDate && !validDate(joiningDate)) return json({ error: 'Choose a valid joining date.' }, 400)
-  if (referralSource.length > 200) return json({ error: 'Referral answer must be 200 characters or fewer.' }, 400)
+  if (password.length < 12 || password.length > 128 || !/[a-z]/i.test(password) || !/\d/.test(password)) return json({ error: 'Use a 12-128 character password containing at least one letter and one number.' }, 400)
+  if (fullName.length < 2 || fullName.length > 120 || !/^[\p{L}\p{M}][\p{L}\p{M} .'-]*$/u.test(fullName)) return json({ error: 'Enter a valid name (2-120 letters).' }, 400)
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail) || contactEmail.length > 254) return json({ error: 'Enter a valid email address.' }, 400)
+  if (!/^\+?[\d\s().-]{7,24}$/.test(mobileNumber) || mobileNumber.replace(/\D/g, '').length < 7 || mobileNumber.replace(/\D/g, '').length > 15) return json({ error: 'Enter a valid mobile number.' }, 400)
 
   const admin = createClient(url, serviceRoleKey, { auth: { persistSession: false, autoRefreshToken: false } })
   const { data: created, error: createError } = await admin.auth.admin.createUser({
     email: accountEmail(username),
     password,
     email_confirm: true,
-    user_metadata: { username },
+    user_metadata: { username, display_name: fullName, contact_email: contactEmail, mobile_number: mobileNumber },
   })
   if (createError || !created.user) {
     const duplicate = createError?.message.toLowerCase().includes('already')
     return json({ error: duplicate ? 'That username is already taken.' : 'Could not create the account. Please try again.' }, duplicate ? 409 : 400)
-  }
-
-  const { error: profileError } = await admin.from('profiles').update({
-    currently_working: currentlyWorking,
-    company_name: currentlyWorking ? companyName || null : null,
-    joining_date: currentlyWorking ? joiningDate || null : null,
-    referral_source: referralSource || null,
-  }).eq('id', created.user.id)
-  if (profileError) {
-    await admin.auth.admin.deleteUser(created.user.id)
-    return json({ error: 'Could not save your optional signup details. Apply the signup personalization database migration and try again.' }, 500)
   }
 
   const { error: usernameError } = await admin.from('username_accounts').insert({
@@ -74,10 +62,4 @@ function json(payload: Record<string, unknown>, status = 200) {
     status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   })
-}
-
-function validDate(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const date = new Date(`${value}T00:00:00.000Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
 }

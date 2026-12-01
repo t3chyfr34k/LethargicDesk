@@ -12,13 +12,12 @@ Your work. Your space. Your control. A local-first personal workspace by Letharg
 
 ```powershell
 npm install
-npm run setup:radicale
 npm run dev
 ```
 
-The one-time Radicale setup prints a generated calendar username and password; save them for **Integrations → Calendar sync · Radicale**. `npm run dev` starts the Vite app and the local Radicale server together, and Ctrl+C stops both. Open the local URL printed by Vite. To run just the frontend, use `npm run dev:web`; to run Radicale separately, use `radicale\start.ps1`.
+`npm run dev` starts the app. Open the local URL printed by Vite.
 
-The app stores workspace data in this browser's IndexedDB when offline. If Supabase is configured, account authentication and cross-device sync still use that Supabase instance; the local Radicale server hosts calendar data only.
+The app uses IndexedDB as a responsive local cache and Supabase for authenticated workspace access and realtime cross-device sync. There is no offline sign-in path; configure Supabase before running the app for normal use. The automated browser suite uses a dedicated e2e Vite mode without real credentials.
 
 ## Build and preview
 
@@ -26,6 +25,21 @@ The app stores workspace data in this browser's IndexedDB when offline. If Supab
 npm run build
 npm run preview
 ```
+
+## Deploy to Render
+
+This repository includes a Render Blueprint for the Node service that serves the Vite app and its authenticated profile API. In Render, create a Blueprint from the repository and set these environment variables in the service settings:
+
+- `NEXT_PUBLIC_SUPABASE_URL`: your Supabase project URL.
+- `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`: the project's publishable key (legacy anon key also works).
+- `MONGODB_URI`: the MongoDB connection string. Keep it server-side; the Vite build does not expose it.
+- `MONGODB_DB`: optional database name override; by default the database named in `MONGODB_URI` is used.
+- `ADMIN_PASSCDIIN`: a strong administrator password, stored only in the Node service environment.
+- `SUPABASE_SERVICE_ROLE_KEY`: required for administrator access to all Supabase accounts and synced workspace records. Store it only in the server environment; never use a `VITE_` or `NEXT_PUBLIC_` prefix.
+
+Only the Supabase URL and publishable key are embedded in the public browser bundle. Never expose a Supabase secret/service-role key, administrator password, or MongoDB URI in frontend variables. Username signup still uses the Supabase `username-auth` Edge Function with its server-side service-role secret. The API verifies each Supabase access token before writing contact details to MongoDB. Render uses `/health` as its liveness check.
+
+Workspace records continue to sync through Supabase and remain cached in browser IndexedDB. Signup contact profiles are stored in MongoDB under `user_profiles`, keyed by the authenticated Supabase user ID. Configure MongoDB Atlas network access for Render's outbound connections and set an appropriately scoped database user. The local CalDAV companion and shared company membership are not hosted by this service. Verify Supabase Auth URL allowlists, RLS policies, MongoDB backups, and the deployed signup function before production use.
 
 ## Data and backups
 
@@ -37,43 +51,37 @@ Use the export icon in the top bar to download a versioned JSON backup. Visit **
 npm run test
 ```
 
+## Browser tests
+
+Install Playwright's Chromium browser once, then run the end-to-end UI suite:
+
+```powershell
+npx playwright install chromium
+npm run test:e2e
+```
+
+The suite starts a local Vite server on port 4173 in an isolated e2e mode without Supabase credentials and uses isolated Chromium contexts. It exercises every enabled navigation page, workspace creation and switching, CRUD and validation paths, project checklists, attendance and timer lifecycles, attendance date edits and bulk ranges with weekday/date exclusions, preference persistence, backups, mobile navigation, and AI proposal approval using mocked provider responses. It does not prove live Supabase synchronization or every possible input/internal logic branch.
+
 Dexie schema versions and local repositories are in `src/lib/database.ts`. Components use the repository layer for persisted data. Shared calculations and validation live in `src/lib/logic.ts`.
 
 ## Supabase live sync
 
-1. Copy `.env.example` to `.env` and set `VITE_SUPABASE_URL` and the Supabase publishable/anon key. Never use a service-role key in the browser.
-2. In the Supabase SQL Editor, apply `supabase/migrations/001_initial_schema.sql`, `supabase/migrations/002_live_sync.sql`, and `supabase/migrations/003_username_auth.sql`.
+1. Copy `.env.example` to `.env` and set `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, and the server-only `MONGODB_URI`. Never add the MongoDB URI or a Supabase service-role key to a `VITE_` or `NEXT_PUBLIC_` variable.
+2. In the Supabase SQL Editor, apply migrations `001` through `005` in order. MongoDB stores signup contact details; no Supabase profile migration is required for those fields.
 3. Deploy `supabase/functions/username-auth` with `npx supabase functions deploy username-auth --no-verify-jwt`. Keep the service-role key in the Edge Function environment only.
-4. Restart Vite. New sign-ups provide a username, password, company name, role and start date. The app creates a Personal workspace and the named company workspace for that account. Users can add more companies later.
+4. Run `npm run dev`. New sign-ups provide name, username, mobile number, contact email, password, and password confirmation. The API verifies the Supabase session and stores contact details in MongoDB. Username remains the sign-in identifier; email verification/login is not enabled yet. After account creation, the user chooses Personal or creates a company workspace in the workspace chooser.
 
-Row Level Security limits cloud records and files to the signed-in user. Each record is scoped by both account ID and workspace ID. Personal and each company workspace use separate IndexedDB databases; workspace metadata and pending deletion queues are also namespaced per account on the device. Signing into a different account does not show the previous account's cached data. Company workspaces are private to the account that created them; shared company membership is not enabled. Google OAuth remains pending. Do not put service-role credentials in the browser.
+Row Level Security limits cloud records and files to the signed-in user. Each record is scoped by both account ID and workspace ID. Personal and each company workspace use separate IndexedDB databases; workspace metadata and pending deletion queues are also namespaced per account on the device. Signing into a different account does not show the previous account's cached data. Company workspaces are private to the account that created them; shared company membership is not enabled. Only username/password sign-in is available when Supabase is configured. Do not put service-role credentials in the browser.
 
 ## Current scope
 
-Personal and company workspaces are selected before entering the app and can be switched from the sidebar. Each account has its own Personal workspace plus company workspaces named by that user. Each workspace has separate tasks, projects, notes, knowledge articles, files, bookmarks, attendance, timers and preferences. Company role history and start/end dates appear with calendar tenure and live daily worked time on the dashboard. The AI Assistant supports user-supplied API providers. App integrations support Vikunja, Forgejo, Nextcloud, ntfy and Radicale using credentials stored locally on the device; integrations require the remote service to permit browser CORS requests. Google login remains pending. Calendar event creation, editing, deletion and daily/weekday/weekly repetition are implemented. Repeating events are stored as one series and rendered into matching calendar days.
+Personal and company workspaces are selected after sign-in and can be switched from the sidebar. Each workspace uses a local cache and syncs tasks, projects, notes, knowledge articles, files, bookmarks, attendance, timers and preferences to the authenticated Supabase account. Attendance records support individual date/time edits and bulk date ranges with excluded weekdays and explicit exception dates. Company role history and start/end dates appear with calendar tenure and live daily worked time on the dashboard. The AI Assistant is available for setup with a provider and API key supplied by the user. Calendar event creation, editing, deletion and daily/weekday/weekly repetition are implemented. Third-party integration navigation and routes are temporarily hidden; their source files are retained. Social sign-in is not included.
 
-## Push notifications with ntfy
+## AI workspace access
 
-Open **Integrations → Push notifications · ntfy**. Use `https://ntfy.sh` or your own server, choose a long, hard-to-guess topic, and subscribe to that same topic in the ntfy app on each device. A topic on the public ntfy server acts like a password, so keep it private. An access token is optional for public topics and can be used with authenticated servers. “Send test notification” checks the connection.
+The AI Assistant can use selected task, project, and note summaries from the active workspace. Each collection is off until selected. When you send a message, the selected data and prompt go directly to the AI provider configured by you; files, attendance, bookmarks, credentials, and other workspaces are not included. The assistant can propose creating or updating tasks and notes, completing a task, or creating a project. Each proposal is validated against the active workspace and requires your explicit **Apply** action before it is saved. The assistant has no direct database, filesystem, or general application-control access.
 
-You can enable due-task reminders, task-timer completion alerts, and a daily briefing, and set the alert times in the workspace timezone. Scheduled alerts are sent while Lethargic Desk is open in a browser and the ntfy settings are remembered on that device; browser-only scheduling cannot run while the app is closed. The current app has no focus-session feature, so the completion alert is attached to the existing task timer.
-
-## Calendar sync with Radicale
-
-Radicale is an optional CalDAV server managed by the app's local launcher. The project setup installs Radicale 3.9.2 in an isolated Python virtual environment, binds it only to `127.0.0.1`, configures bcrypt password authentication and persistent local storage, and creates a starter calendar. After the one-time setup above, `npm run dev` launches Radicale with Lethargic Desk. To start Radicale by itself from the repository root in PowerShell:
-
-```powershell
-.\radicale\setup.ps1
-.\radicale\start.ps1
-```
-
-Setup prints a generated Radicale username and password once; save them. The dev launcher lets Vite select an available port (so an existing server on 5173 does not prevent startup) and updates Radicale's allowed local origin to match. The server is local-only and this configuration is for development; use HTTPS and a deployment-specific CORS origin before making a CalDAV server reachable over a network.
-
-Then open **Integrations → Calendar sync · Radicale** and enter the generated credentials and collection URL printed by setup (`http://127.0.0.1:5232/lethargicdesk/calendar/`). Test the connection, then choose **Sync calendar now**. New connections default to import-only; choose export-only or two-way sync when appropriate. Linked event edits and deletions are synchronized; remote deletions are kept locally to avoid accidental data loss. Calendar credentials are remembered only when that option is enabled.
-
-The setup follows Radicale's [v3 quick start](https://radicale.org/v3.html#simple-5-minute-setup), but keeps authentication enabled: the docs' `--auth-type none` example accepts any username and password and is explicitly marked insecure. The server configuration uses Radicale's [htpasswd authentication](https://radicale.org/v3.html#authentication), filesystem storage and configurable HTTP headers for browser CORS. Runtime data and password hashes stay under the ignored `.radicale-data` directory; the plaintext password is not written to disk.
-
-# Username authentication setup
+## Username authentication setup
 
 Username accounts use Supabase Auth for password hashing and sessions. The app never stores or sends plaintext passwords to a database table. Supabase Auth uses an internal, non-deliverable address for its email identifier; users only enter usernames in the app.
 
@@ -85,10 +93,14 @@ npx supabase db push
 npx supabase functions deploy username-auth --no-verify-jwt
 ```
 
-The project reference is the subdomain in the Supabase project URL. The Edge Function uses the platform-provided `SUPABASE_SERVICE_ROLE_KEY` server-side; do not put a service-role or secret key in `.env` or frontend code. Sign-in uses Supabase Auth directly and does not require the Edge Function. Usernames are 3–24 lowercase letters, numbers, dots, underscores, or hyphens; passwords must be 12–128 characters.
+The project reference is the subdomain in the Supabase project URL. The Edge Function uses the platform-provided `SUPABASE_SERVICE_ROLE_KEY` server-side. Keep it in server-side environment settings only, never in a `VITE_` or `NEXT_PUBLIC_` variable. Sign-in uses Supabase Auth directly and does not require the Edge Function. Usernames are 3–24 lowercase letters, numbers, dots, underscores, or hyphens; passwords must be 12–128 characters and include at least one letter and one number.
 
 ## Public holidays in Calendar
 
 The Calendar loads the selected year's public holidays from the Nager.Date API, lets each signed-in account/workspace choose a country, and shades Saturdays and Sundays. Existing attendance entries marked as company holidays or leave also appear in the calendar. Country availability follows Nager.Date's supported-country list; if a country is not provided, the calendar keeps showing weekends and manually recorded company holidays. Holiday data requires an internet connection and is not copied into Supabase.
 
-The ntfy settings include priority, tags, and an optional click URL. Reminder messages intentionally contain task counts or generic prompts rather than task titles or timer descriptions, which helps limit private data sent to a topic. Browser-based reminder checks still require the app to be open; reliable delivery while it is closed needs a running companion service or a server-side scheduler.
+## Signup device details and administrator logs
+
+Before account creation, the signup page tells users which technical details are collected. On successful signup the server records the request IP address and timestamp; the browser sends its detected browser name/version, operating system/version, device category, language, and timezone. These details are stored with the user's MongoDB profile and are visible only in the protected administrator console. The IP address comes from the hosting request proxy; no IP geolocation lookup or hardware fingerprint is performed.
+
+The administrator log records API request method/route/status and duration, server start/shutdown and unhandled errors, browser exceptions, authentication outcomes, and workspace record create/update/delete activity by collection. It deliberately excludes passwords, access tokens, task titles, notes, and record payloads. MongoDB stores events in `admin_event_logs` with a 180-day TTL. If MongoDB is unavailable, the server keeps a bounded in-memory log buffer until restart; the console indicates this mode. Configure `MONGODB_URI` and `ADMIN_PASSCDIIN` in the server environment. To let the console enumerate Supabase Auth accounts and synced Supabase records, also configure `SUPABASE_SERVICE_ROLE_KEY` server-side only.

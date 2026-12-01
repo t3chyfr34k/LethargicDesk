@@ -43,6 +43,7 @@ process.on('SIGINT', () => void shutdown(0))
 process.on('SIGTERM', () => void shutdown(0))
 
 async function main() {
+  launch('API', process.execPath, ['server/index.js'])
   viteServer = await createServer({ root, configFile: path.join(root, 'vite.config.ts'), server: { host: '0.0.0.0' } })
   await viteServer.listen()
   viteServer.printUrls()
